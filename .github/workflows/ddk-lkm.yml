@@ -66,6 +66,10 @@ jobs:
           EXTRA_ARGS="$EXTRA_ARGS KSU_IS_PR_BUILD=1"
         fi
         CONFIG_KSU=m CC=clang make $EXTRA_ARGS
+
+        if [ -n "$EXPECTED_HASH" ]; then
+          grep --fixed-strings --quiet --text "$EXPECTED_HASH" kernelsu.ko
+        fi
         
         echo "=== Build completed ==="
 
@@ -88,4 +92,5 @@ jobs:
       with:
         name: aarch64-${{ inputs.kmi }}-lkm
         path: /github/workspace/out/aarch64/${{ inputs.kmi }}_kernelsu.ko
+        if-no-files-found: error
 

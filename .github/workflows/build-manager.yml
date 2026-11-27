@@ -36,6 +36,7 @@ on:
       - 'Cargo.lock'
       - 'Cargo.toml'
   workflow_call:
+  workflow_dispatch:
 
 jobs:
   generate-key:
@@ -47,6 +48,12 @@ jobs:
       keystore_password: ${{ steps.gen.outputs.keystore_password }}
       key_password: ${{ steps.gen.outputs.key_password }}
     steps:
+      - name: Setup Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+
       - name: Generate temporary keystore
         if: github.event_name == 'pull_request'
         id: gen
@@ -68,26 +75,49 @@ jobs:
 
           echo "keystore=$(base64 -w 0 pr-key.jks)" >> $GITHUB_OUTPUT
 
-      - name: Extract certificate hash and size
+      - name: Export production signing certificate
+        if: github.event_name != 'pull_request'
+        env:
+          KEYSTORE: ${{ secrets.KEYSTORE }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          STORE_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_PASS: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          : "${KEYSTORE:?Set KEYSTORE to the base64-encoded signing JKS}"
+          : "${KEY_ALIAS:?Set KEY_ALIAS to the JKS key alias}"
+          : "${STORE_PASS:?Set KEYSTORE_PASSWORD}"
+          : "${KEY_PASS:?Set KEY_PASSWORD}"
+          umask 077
+          KEYSTORE_FILE="$RUNNER_TEMP/manager-signing.jks"
+          printf '%s' "$KEYSTORE" | base64 --decode > "$KEYSTORE_FILE"
+          keytool -exportcert \
+            -alias "$KEY_ALIAS" \
+            -keystore "$KEYSTORE_FILE" \
+            -storepass:env STORE_PASS \
+            -file manager-cert.der
+          rm -f "$KEYSTORE_FILE"
+
+      - name: Export PR signing certificate
         if: github.event_name == 'pull_request'
-        id: extract
         env:
           STORE_PASS: ${{ steps.gen.outputs.keystore_password }}
         run: |
-          # Export DER certificate
           keytool -exportcert \
             -alias pr-key \
             -keystore pr-key.jks \
-            -storepass "$STORE_PASS" \
-            -file pr-cert.der
+            -storepass:env STORE_PASS \
+            -file manager-cert.der
 
+      - name: Extract certificate hash and size
+        id: extract
+        run: |
           # Calculate size in hex
-          SIZE_DEC=$(stat -c%s pr-cert.der)
+          SIZE_DEC=$(stat -c%s manager-cert.der)
           SIZE_HEX=$(printf '0x%04x' "$SIZE_DEC")
           echo "expected_size=$SIZE_HEX" >> $GITHUB_OUTPUT
 
           # Calculate SHA256 hash
-          HASH=$(sha256sum pr-cert.der | awk '{print $1}')
+          HASH=$(sha256sum manager-cert.der | awk '{print $1}')
           echo "expected_hash=$HASH" >> $GITHUB_OUTPUT
 
           echo "Certificate size: $SIZE_HEX ($SIZE_DEC bytes)"
@@ -97,8 +127,8 @@ jobs:
     needs: generate-key
     uses: ./.github/workflows/build-lkm.yml
     with:
-      expected_size: ${{ needs.generate-key.outputs.expected_size || '' }}
-      expected_hash: ${{ needs.generate-key.outputs.expected_hash || '' }}
+      expected_size: ${{ needs.generate-key.outputs.expected_size }}
+      expected_hash: ${{ needs.generate-key.outputs.expected_hash }}
     secrets: inherit
 
   build-ksuinit:
@@ -113,8 +143,7 @@ jobs:
       pack_ksuinit: true
 
   build-manager:
-    needs: [generate-key]
-    if: always() && needs.generate-key.result == 'success'
+    needs: [generate-key, build-ksud]
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -126,33 +155,23 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Write key
-        if: ${{ ( github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' )) || github.ref_type == 'tag' }}
-        run: |
-          if [ ! -z "${{ secrets.KEYSTORE }}" ]; then
-            {
-              echo KEYSTORE_PASSWORD='${{ secrets.KEYSTORE_PASSWORD }}'
-              echo KEY_ALIAS='${{ secrets.KEY_ALIAS }}'
-              echo KEY_PASSWORD='${{ secrets.KEY_PASSWORD }}'
-              echo KEYSTORE_FILE='key.jks'
-            } >> gradle.properties
-            echo "${{ secrets.KEYSTORE }}" | base64 -d > key.jks
-          fi
+      - name: Download bundled arm64 ksud
+        uses: actions/download-artifact@v8
+        with:
+          name: ksud-aarch64-linux-android
+          path: artifacts/ksud-aarch64-linux-android
 
-      - name: Write PR key
-        if: github.event_name == 'pull_request'
-        env:
-          PR_KEYSTORE: ${{ needs.generate-key.outputs.keystore }}
-          PR_KEYSTORE_PASSWORD: ${{ needs.generate-key.outputs.keystore_password }}
-          PR_KEY_PASSWORD: ${{ needs.generate-key.outputs.key_password }}
+      - name: Place bundled ksud
         run: |
-          echo "$PR_KEYSTORE" | base64 -d > pr-key.jks
-          {
-            echo KEYSTORE_PASSWORD="$PR_KEYSTORE_PASSWORD"
-            echo KEY_ALIAS='pr-key'
-            echo KEY_PASSWORD="$PR_KEY_PASSWORD"
-            echo KEYSTORE_FILE='pr-key.jks'
-          } >> gradle.properties
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+          cp ../artifacts/ksud-aarch64-linux-android/ksud app/src/main/jniLibs/arm64-v8a/libksud.so
+
+      - name: Write signing key
+        env:
+          KEYSTORE: ${{ github.event_name == 'pull_request' && needs.generate-key.outputs.keystore || secrets.KEYSTORE }}
+        run: |
+          umask 077
+          printf '%s' "$KEYSTORE" | base64 --decode > "$RUNNER_TEMP/manager-signing.jks"
 
       - name: Setup Java
         uses: actions/setup-java@v6
@@ -164,6 +183,11 @@ jobs:
         uses: gradle/actions/setup-gradle@v6
 
       - name: Build with Gradle
+        env:
+          ORG_GRADLE_PROJECT_KEYSTORE_FILE: ${{ runner.temp }}/manager-signing.jks
+          ORG_GRADLE_PROJECT_KEY_ALIAS: ${{ github.event_name == 'pull_request' && 'pr-key' || secrets.KEY_ALIAS }}
+          ORG_GRADLE_PROJECT_KEYSTORE_PASSWORD: ${{ github.event_name == 'pull_request' && needs.generate-key.outputs.keystore_password || secrets.KEYSTORE_PASSWORD }}
+          ORG_GRADLE_PROJECT_KEY_PASSWORD: ${{ github.event_name == 'pull_request' && needs.generate-key.outputs.key_password || secrets.KEY_PASSWORD }}
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             ./gradlew clean assembleRelease -PIS_PR_BUILD=true
@@ -172,15 +196,15 @@ jobs:
           fi
 
       - name: Upload build artifact
-        if: ${{ github.event_name == 'pull_request' || (github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')) || github.ref_type == 'tag' }}
         uses: actions/upload-artifact@v7
         with:
           name: manager-gradle
           path: manager/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
 
       - name: Upload mappings
         uses: actions/upload-artifact@v7
-        if: ${{ ( github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' )) || github.ref_type == 'tag' }}
+        if: github.event_name != 'pull_request'
         with:
           name: "mappings"
           path: "manager/app/build/outputs/mapping/release/"
@@ -230,50 +254,73 @@ jobs:
           cp -f "$ARM64_KSUD" target/aarch64-linux-android/release/ksud
 
       - name: Prepare signing inputs
-        if: ${{ github.event_name == 'pull_request' || (github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')) || github.ref_type == 'tag' }}
         env:
-          PR_KEYSTORE: ${{ needs.generate-key.outputs.keystore }}
-          PR_KEYSTORE_PASSWORD: ${{ needs.generate-key.outputs.keystore_password }}
-          PR_KEY_PASSWORD: ${{ needs.generate-key.outputs.key_password }}
-          PROD_KEYSTORE: ${{ secrets.KEYSTORE }}
-          PROD_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          PROD_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          PROD_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          KEYSTORE: ${{ github.event_name == 'pull_request' && needs.generate-key.outputs.keystore || secrets.KEYSTORE }}
         run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            echo "$PR_KEYSTORE" | base64 -d > pr-key.jks
-            echo "SIGN_KEYSTORE_FILE=pr-key.jks" >> $GITHUB_ENV
-            echo "SIGN_KEY_ALIAS=pr-key" >> $GITHUB_ENV
-            echo "SIGN_KEYSTORE_PASSWORD=$PR_KEYSTORE_PASSWORD" >> $GITHUB_ENV
-            echo "SIGN_KEY_PASSWORD=$PR_KEY_PASSWORD" >> $GITHUB_ENV
-          else
-            test -n "$PROD_KEYSTORE"
-            echo "$PROD_KEYSTORE" | base64 -d > key.jks
-            echo "SIGN_KEYSTORE_FILE=key.jks" >> $GITHUB_ENV
-            echo "SIGN_KEY_ALIAS=$PROD_KEY_ALIAS" >> $GITHUB_ENV
-            echo "SIGN_KEYSTORE_PASSWORD=$PROD_KEYSTORE_PASSWORD" >> $GITHUB_ENV
-            echo "SIGN_KEY_PASSWORD=$PROD_KEY_PASSWORD" >> $GITHUB_ENV
-          fi
+          umask 077
+          printf '%s' "$KEYSTORE" | base64 --decode > "$RUNNER_TEMP/manager-signing.jks"
 
       - name: Repack and resign
-        if: ${{ github.event_name == 'pull_request' || (github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')) || github.ref_type == 'tag' }}
+        env:
+          SIGN_KEY_ALIAS: ${{ github.event_name == 'pull_request' && 'pr-key' || secrets.KEY_ALIAS }}
+          SIGN_KEYSTORE_PASSWORD: ${{ github.event_name == 'pull_request' && needs.generate-key.outputs.keystore_password || secrets.KEYSTORE_PASSWORD }}
+          SIGN_KEY_PASSWORD: ${{ github.event_name == 'pull_request' && needs.generate-key.outputs.key_password || secrets.KEY_PASSWORD }}
         run: |
           python3 repack_apk.py repack \
             -b release \
             -t release \
             -a arm64-v8a \
-            -K "$SIGN_KEYSTORE_FILE" \
+            -K "$RUNNER_TEMP/manager-signing.jks" \
             -A "$SIGN_KEY_ALIAS" \
             -P "$SIGN_KEYSTORE_PASSWORD" \
             -S "$SIGN_KEY_PASSWORD" \
             --strip
 
+      - name: Verify final APK signature and embedded modules
+        env:
+          EXPECTED_SIZE: ${{ needs.generate-key.outputs.expected_size }}
+          EXPECTED_HASH: ${{ needs.generate-key.outputs.expected_hash }}
+        run: |
+          APK=$(find dist -maxdepth 1 -name "*.apk" -print -quit)
+          test -n "$APK"
+          "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --verbose --print-certs-pem "$APK" > "$RUNNER_TEMP/manager-signature.txt"
+          python3 - "$APK" "$RUNNER_TEMP/manager-signature.txt" <<'PY'
+          import base64
+          import hashlib
+          import os
+          import re
+          import sys
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          apk, report = map(Path, sys.argv[1:])
+          signature = report.read_text()
+          if not re.search(r"Verified using v2 scheme.*: true", signature):
+              raise SystemExit("The APK must have a valid v2 signature")
+          if re.search(r"Verified using v3(?:\.\d+)? scheme.*: true", signature):
+              raise SystemExit("The kernel requires v2-only signing")
+          certs = re.findall(r"-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----", signature, re.S)
+          if len(certs) != 1:
+              raise SystemExit("Expected one signing certificate")
+          certificate = base64.b64decode(certs[0])
+          if len(certificate) != int(os.environ["EXPECTED_SIZE"], 16):
+              raise SystemExit("APK certificate length differs from the LKM build")
+          if hashlib.sha256(certificate).hexdigest() != os.environ["EXPECTED_HASH"]:
+              raise SystemExit("APK signing certificate differs from the LKM build")
+          with ZipFile(apk) as archive:
+              daemon = archive.read("lib/arm64-v8a/libksud.so")
+          for asset in (b"android13-5.15_kernelsu.ko", b"ksuinit"):
+              if asset not in daemon:
+                  raise SystemExit(f"Missing bundled asset: {asset.decode()}")
+          print("Verified APK v2 certificate, android13-5.15 LKM and ksuinit")
+          PY
+
       - name: Upload build artifact
-        if: ${{ github.event_name == 'pull_request' || (github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')) || github.ref_type == 'tag' }}
         uses: actions/upload-artifact@v7
         with:
           name: manager
           path: dist/*.apk
+          if-no-files-found: error
 
       - name: Upload to telegram
         if: github.event_name != 'pull_request' && steps.need_upload.outputs.UPLOAD == 'true'
