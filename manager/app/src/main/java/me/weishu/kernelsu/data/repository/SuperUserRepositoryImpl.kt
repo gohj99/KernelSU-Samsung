@@ -12,7 +12,9 @@ import android.os.SystemClock
 import android.util.Log
 import com.topjohnwu.superuser.Shell
 import com.topjohnwu.superuser.ipc.RootService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import me.weishu.kernelsu.IKsuInterface
@@ -23,7 +25,9 @@ import me.weishu.kernelsu.data.model.WEBVIEW_ZYGOTE_UID
 import me.weishu.kernelsu.ksuApp
 import me.weishu.kernelsu.ui.KsuService
 import me.weishu.kernelsu.ui.util.KsuCli
+import java.io.IOException
 import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 class SuperUserRepositoryImpl : SuperUserRepository {
 
@@ -81,12 +85,10 @@ class SuperUserRepositoryImpl : SuperUserRepository {
                     ai.uid != WEBVIEW_ZYGOTE_UID &&
                             (ai.flags and ApplicationInfo.FLAG_HAS_CODE) != 0
                 }.map {
-                    val appInfo = it.applicationInfo!!
-                    val profile = Natives.getAppProfile(it.packageName, appInfo.uid)
                     AppInfo(
-                        label = appInfo.loadLabel(pm).toString(),
+                        label = it.applicationInfo?.nonLocalizedLabel?.toString() ?: it.packageName,
                         packageInfo = it,
-                        profile = profile,
+                        profile = null,
                     )
                 }.toMutableList()
 
@@ -101,19 +103,35 @@ class SuperUserRepositoryImpl : SuperUserRepository {
                 newApps += AppInfo(
                     label = "WebView Zygote",
                     packageInfo = placeholder,
-                    profile = Natives.getAppProfile(WEBVIEW_ZYGOTE_PROFILE_KEY, WEBVIEW_ZYGOTE_UID),
+                    profile = null,
                     profileKey = WEBVIEW_ZYGOTE_PROFILE_KEY,
                     special = true,
                 )
 
-                Log.i(TAG, "load cost: ${SystemClock.elapsedRealtime() - start}")
+                Log.i(TAG, "Package enumeration took ${SystemClock.elapsedRealtime() - start} ms")
                 Pair(newApps, idsArray.toList())
             } finally {
-                withContext(Dispatchers.Main) {
+                withContext(Dispatchers.Main + NonCancellable) {
                     RootService.unbind(currentConnection)
                 }
             }
+        }.onFailure {
+            if (it is CancellationException) throw it
         }
+    }
+
+    // Called by the list loader on its IO dispatcher.
+    override fun loadAppDetails(app: AppInfo): AppInfo {
+        val label = if (app.special) app.label else {
+            try {
+                app.packageInfo.applicationInfo?.loadLabel(ksuApp.packageManager)?.toString()
+                    ?: app.label
+            } catch (e: RuntimeException) {
+                Log.w(TAG, "Failed to load label for ${app.packageName}", e)
+                app.label
+            }
+        }
+        return app.copy(label = label, profile = Natives.getAppProfile(app.profileKey, app.uid))
     }
 
     override suspend fun refreshProfiles(currentApps: List<AppInfo>): Result<List<AppInfo>> = withContext(Dispatchers.IO) {
@@ -124,6 +142,8 @@ class SuperUserRepositoryImpl : SuperUserRepository {
                 val profile = Natives.getAppProfile(it.profileKey, it.uid)
                 it.copy(profile = profile)
             }
+        }.onFailure {
+            if (it is CancellationException) throw it
         }
     }
 
@@ -131,6 +151,7 @@ class SuperUserRepositoryImpl : SuperUserRepository {
         crossinline onDisconnect: () -> Unit = {}
     ): Pair<IBinder, ServiceConnection> = withContext(Dispatchers.Main) {
         suspendCancellableCoroutine { cont ->
+            val mainHandler = Handler(Looper.getMainLooper())
             val connection = object : ServiceConnection {
                 override fun onServiceDisconnected(name: ComponentName?) {
                     onDisconnect()
@@ -139,6 +160,8 @@ class SuperUserRepositoryImpl : SuperUserRepository {
                 override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
                     if (cont.isActive) {
                         cont.resume(binder as IBinder to this)
+                    } else {
+                        RootService.unbind(this)
                     }
                 }
             }
@@ -147,7 +170,7 @@ class SuperUserRepositoryImpl : SuperUserRepository {
                 if (Looper.myLooper() == Looper.getMainLooper()) {
                     RootService.unbind(connection)
                 } else {
-                    Handler(Looper.getMainLooper()).post {
+                    mainHandler.post {
                         RootService.unbind(connection)
                     }
                 }
@@ -157,11 +180,20 @@ class SuperUserRepositoryImpl : SuperUserRepository {
 
             val task = RootService.bindOrTask(
                 intent,
-                Shell.EXECUTOR,
+                { callback -> mainHandler.post(callback) },
                 connection,
             )
-            val shell = KsuCli.SHELL
-            task?.let { shell.execTask(it) }
+            if (task != null) {
+                Shell.EXECUTOR.execute {
+                    try {
+                        KsuCli.SHELL.execTask(task)
+                    } catch (e: IOException) {
+                        mainHandler.post {
+                            if (cont.isActive) cont.resumeWithException(e)
+                        }
+                    }
+                }
+            }
         }
     }
 }

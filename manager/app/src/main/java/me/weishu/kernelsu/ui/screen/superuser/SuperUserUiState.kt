@@ -17,11 +17,13 @@ data class GroupedApps(
     val shouldUmount: Boolean,
     val ownerName: String? = null,
     val matchedIdentifiers: Set<String> = emptySet(),
+    val detailsLoaded: Boolean = true,
 )
 
 @Stable
 data class SuperUserUiState(
     val isRefreshing: Boolean = false,
+    val isLoadingAppDetails: Boolean = false,
     val hasLoaded: Boolean = false,
     val groupedApps: List<GroupedApps> = emptyList(),
     val recentlyInstalledResults: List<GroupedApps> = emptyList(),
@@ -45,6 +47,7 @@ data class SuperUserActions(
     val onToggleShowOnlyPrimaryUserApps: () -> Unit,
     val onUpdateSortConfig: (AppSortConfig) -> Unit,
     val onOpenProfile: (GroupedApps) -> Unit,
+    val onVisibleGroupsChange: (List<Int>, Boolean) -> Unit,
 )
 
 @Immutable

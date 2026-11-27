@@ -44,22 +44,22 @@ fun AppIconImage(
     val iconKey = IconKey(applicationInfo.uid, applicationInfo.packageName, applicationInfo.sourceDir)
 
     Box(modifier = modifier) {
-        val initiallyCached = remember(iconKey) {
-            AppIconCache.getCached(applicationInfo, targetSizePx) != null
+        val cachedIcon = remember(iconKey, targetSizePx) {
+            AppIconCache.getCached(applicationInfo, targetSizePx)
         }
 
-        var appBitmap by remember(iconKey) {
-            mutableStateOf(AppIconCache.getCached(applicationInfo, targetSizePx))
+        var appBitmap by remember(iconKey, targetSizePx) {
+            mutableStateOf(cachedIcon)
         }
 
-        if (!initiallyCached) {
-            LaunchedEffect(iconKey) {
+        if (cachedIcon == null) {
+            LaunchedEffect(iconKey, targetSizePx) {
                 appBitmap = AppIconCache.loadIcon(context, applicationInfo, targetSizePx)
             }
         }
 
         val icon = appBitmap
-        if (initiallyCached && icon != null) {
+        if (cachedIcon != null && icon != null) {
             val imageBitmap = remember(icon) { icon.asImageBitmap() }
             Image(
                 bitmap = imageBitmap,

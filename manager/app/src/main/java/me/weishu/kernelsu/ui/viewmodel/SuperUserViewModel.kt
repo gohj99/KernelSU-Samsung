@@ -2,18 +2,26 @@ package me.weishu.kernelsu.ui.viewmodel
 
 import android.content.pm.ApplicationInfo
 import android.util.Log
+import android.util.LruCache
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.yield
 import me.weishu.kernelsu.Natives
 import me.weishu.kernelsu.data.repository.SettingsRepository
 import me.weishu.kernelsu.data.repository.SettingsRepositoryImpl
@@ -23,6 +31,7 @@ import me.weishu.kernelsu.ksuApp
 import me.weishu.kernelsu.ui.component.SearchStatus
 import me.weishu.kernelsu.ui.screen.superuser.GroupedApps
 import me.weishu.kernelsu.ui.screen.superuser.SuperUserUiState
+import me.weishu.kernelsu.ui.util.AppIconCache
 import me.weishu.kernelsu.ui.util.PinyinUtil
 import me.weishu.kernelsu.ui.util.ownerNameForUid
 import me.weishu.kernelsu.ui.util.pickPrimary
@@ -84,6 +93,7 @@ class SuperUserViewModel(
 
     companion object {
         private const val TAG = "SuperUserViewModel"
+        private const val DETAILS_BATCH_SIZE = 16
 
         private val appsLock = Any()
         private var cachedApps: List<AppInfo> = emptyList()
@@ -92,6 +102,22 @@ class SuperUserViewModel(
 
         val apps: List<AppInfo>
             get() = synchronized(appsLock) { cachedApps }
+
+        internal suspend fun loadAppsForWebUi() {
+            if (apps.isNotEmpty()) return
+            val repo = SuperUserRepositoryImpl()
+            repo.getAppList().onSuccess { (packages, _) ->
+                val loaded = withContext(Dispatchers.IO) {
+                    packages.map {
+                        ensureActive()
+                        repo.loadAppDetails(it)
+                    }
+                }
+                synchronized(appsLock) {
+                    if (cachedApps.isEmpty()) cachedApps = loaded
+                }
+            }.onFailure { Log.e(TAG, "Failed to load packages for WebUI", it) }
+        }
 
         @JvmStatic
         fun getGroupedApp(uid: Int): GroupedApps? {
@@ -105,13 +131,49 @@ class SuperUserViewModel(
     val uiState: StateFlow<SuperUserUiState> = _uiState.asStateFlow()
 
     private val refreshMutex = Mutex()
+    private val listMutex = Mutex()
     private val searchQuery = MutableStateFlow("")
-    private var sortJob: Job? = null
+    private val pinyinCache = LruCache<String, String>(2048)
+    private val visibleUids = MutableStateFlow(emptyList<Int>())
+    private val iconSize = MutableStateFlow(0)
+    private val iconGroups = MutableStateFlow(emptyList<GroupedApps>())
+    private var allGroups = emptyList<GroupedApps>()
+    private var mainListUids = emptyList<Int>()
+    private var searchListUids = emptyList<Int>()
+    @Volatile private var requestedUid: Int? = null
+    private var loadedApps = emptyList<AppInfo>()
     var isNeedRefresh = false
         private set
 
     init {
         viewModelScope.launchSearchQueryCollector(searchQuery, ::applySearchText)
+        viewModelScope.launch {
+            combine(iconSize, iconGroups, ::Pair).collectLatest { (size, groups) ->
+                if (size > 0) preloadIcons(groups, size)
+            }
+        }
+    }
+
+    fun setIconSize(size: Int) {
+        iconSize.value = size
+    }
+
+    fun setVisibleGroups(uids: List<Int>, search: Boolean) {
+        if (search) searchListUids = uids else mainListUids = uids
+        visibleUids.value = searchListUids.ifEmpty { mainListUids }
+    }
+
+    suspend fun awaitAppDetails(uid: Int): Boolean {
+        requestedUid = uid
+        try {
+            val state = uiState.first { state ->
+                (!state.isRefreshing && !state.isLoadingAppDetails) ||
+                    state.groupedApps.any { it.uid == uid && it.detailsLoaded }
+            }
+            return state.groupedApps.any { it.uid == uid && it.detailsLoaded }
+        } finally {
+            if (requestedUid == uid) requestedUid = null
+        }
     }
 
     fun markNeedRefresh() {
@@ -131,20 +193,13 @@ class SuperUserViewModel(
     fun updateSortConfig(config: AppSortConfig): Job {
         settingsRepo.superuserSortOption = config.toInt()
         _uiState.update { it.copy(sortConfig = config) }
-        sortJob?.cancel()
-        return viewModelScope.launch {
-            val current = _uiState.value.groupedApps
-            if (current.isEmpty()) return@launch
-            updateVisibleApps(current)
-        }.also { sortJob = it }
+        return refilterVisibleApps()
     }
 
     private fun refilterVisibleApps(): Job = viewModelScope.launch {
-        // Re-filter when a filter setting changes
-        val grouped = withContext(Dispatchers.IO) {
-            buildGroups(filterApps(apps))
+        listMutex.withLock {
+            updateVisibleApps()
         }
-        updateVisibleApps(grouped)
     }
 
     fun toggleShowSystemApps(): Job {
@@ -180,7 +235,7 @@ class SuperUserViewModel(
             val matchedIdentifiers = group.apps.filter {
                 it.label.contains(text, true) ||
                         it.displayIdentifier.contains(text, true) ||
-                        PinyinUtil.toPinyin(it.label).contains(text, true)
+                        pinyinForLabel(it.label).contains(text, true)
             }.mapTo(linkedSetOf()) { it.displayIdentifier }
 
             if (matchedIdentifiers.isEmpty()) {
@@ -196,6 +251,9 @@ class SuperUserViewModel(
             }
         }
     }
+
+    private fun pinyinForLabel(label: String): String =
+        pinyinCache.get(label) ?: PinyinUtil.toPinyin(label).also { pinyinCache.put(label, it) }
 
     private suspend fun applySearchText(text: String) {
         _uiState.update {
@@ -216,15 +274,19 @@ class SuperUserViewModel(
             return
         }
 
-        val result = withContext(Dispatchers.IO) {
-            filterSearchResults(_uiState.value.groupedApps, text)
-        }
-
-        _uiState.update {
-            it.copy(
-                searchResults = result,
-                searchStatus = it.searchStatus.copy(resultStatus = searchResultStatusFor(text, result.isEmpty()))
-            )
+        listMutex.withLock {
+            val state = _uiState.value
+            val result = withContext(Dispatchers.Default) {
+                filterSearchResults(state.groupedApps, text)
+            }
+            _uiState.update {
+                if (it.searchStatus.searchText != text) it else it.copy(
+                    searchResults = result,
+                    searchStatus = it.searchStatus.copy(
+                        resultStatus = resultStatus(text, result, it.isRefreshing || it.isLoadingAppDetails)
+                    )
+                )
+            }
         }
     }
 
@@ -234,76 +296,156 @@ class SuperUserViewModel(
         }
     }
 
-    private suspend fun updateVisibleApps(grouped: List<GroupedApps>, resort: Boolean = true) {
-        val sortConfig = _uiState.value.sortConfig
-        val searchText = _uiState.value.searchStatus.searchText
-        val (sorted, searchResults, recentlyInstalledResults) = withContext(Dispatchers.IO) {
-            val s = if (resort) sortGroups(grouped, sortConfig) else grouped
-            Triple(s, filterSearchResults(s, searchText), buildRecentlyInstalledGroups(s))
-        }
-        _uiState.update {
-            it.copy(
-                groupedApps = sorted,
-                recentlyInstalledResults = recentlyInstalledResults,
-                searchResults = searchResults,
-                searchStatus = it.searchStatus.copy(
-                    resultStatus = searchResultStatusFor(searchText, searchResults.isEmpty())
+    private fun resultStatus(text: String, results: List<GroupedApps>, loading: Boolean) =
+        if (loading && results.isEmpty()) searchLoadingStatusFor(text)
+        else searchResultStatusFor(text, results.isEmpty())
+
+    // Call under listMutex so search, filter changes and detail batches publish in order.
+    private suspend fun updateVisibleApps(resort: Boolean = true, finishLoading: Boolean = false) {
+        while (true) {
+            val state = _uiState.value
+            val searchText = state.searchStatus.searchText
+            val (sorted, searchResults, recentlyInstalledResults) = withContext(Dispatchers.Default) {
+                val visible = allGroups.mapNotNull { group ->
+                    val apps = group.apps.filter { isVisible(it, state) }
+                    when {
+                        apps.isEmpty() -> null
+                        apps.size == group.apps.size -> group
+                        else -> group.copy(
+                            apps = apps,
+                            primary = pickPrimary(apps),
+                            anyAllowSu = apps.any { it.allowSu },
+                            anyCustom = apps.any { it.hasCustomProfile },
+                        )
+                    }
+                }
+                val groups = if (resort) sortGroups(visible, state.sortConfig) else {
+                    val byUid = visible.associateBy { it.uid }
+                    val existingUids = state.groupedApps.mapTo(hashSetOf()) { it.uid }
+                    state.groupedApps.mapNotNull { byUid[it.uid] } + visible.filter { it.uid !in existingUids }
+                }
+                Triple(groups, filterSearchResults(groups, searchText), buildRecentlyInstalledGroups(groups))
+            }
+            val current = _uiState.value
+            if (current.sortConfig != state.sortConfig ||
+                current.showSystemApps != state.showSystemApps ||
+                current.showOnlyPrimaryUserApps != state.showOnlyPrimaryUserApps ||
+                current.searchStatus.searchText != searchText
+            ) continue
+
+            _uiState.update {
+                val loadingDetails = it.isLoadingAppDetails && !finishLoading
+                it.copy(
+                    groupedApps = sorted,
+                    recentlyInstalledResults = recentlyInstalledResults,
+                    searchResults = searchResults,
+                    isLoadingAppDetails = loadingDetails,
+                    searchStatus = it.searchStatus.copy(
+                        resultStatus = resultStatus(searchText, searchResults, it.isRefreshing || loadingDetails)
+                    )
                 )
-            )
-        }
-    }
-
-    private fun filterApps(list: List<AppInfo>): List<AppInfo> {
-        val currentState = _uiState.value
-
-        return list.filter {
-            if (it.packageName == ksuApp.packageName) return@filter false
-            // UID 1053 is the single system-wide WebView zygote (primary user only).
-            if (it.isWebViewZygote) return@filter true
-            if (it.allowSu || it.hasCustomProfile) {
-                return@filter true
             }
-            val userFilter = !currentState.showOnlyPrimaryUserApps || it.uid / 100000 == 0
-            val isSystemApp = it.packageInfo.applicationInfo!!.flags.and(ApplicationInfo.FLAG_SYSTEM) != 0
-            val typeFilter = it.uid == 2000
-                    || currentState.showSystemApps
-                    || !isSystemApp
-            userFilter && typeFilter
+            return
         }
     }
 
-    private fun buildCachedGroups(apps: List<AppInfo>): List<GroupedApps> {
-        return buildGroups(apps.filter { it.packageName != ksuApp.packageName })
+    private fun isVisible(app: AppInfo, state: SuperUserUiState): Boolean {
+        if (app.packageName == ksuApp.packageName) return false
+        if (app.isWebViewZygote || app.allowSu || app.hasCustomProfile) return true
+        val userFilter = !state.showOnlyPrimaryUserApps || app.uid / 100000 == 0
+        val isSystemApp = app.packageInfo.applicationInfo!!.flags and ApplicationInfo.FLAG_SYSTEM != 0
+        return userFilter && (app.uid == 2000 || state.showSystemApps || !isSystemApp)
     }
 
-    private fun buildGroups(
+    private fun groupComparator() = compareBy<AppInfo> {
+        when {
+            it.allowSu -> 0
+            it.hasCustomProfile -> 1
+            else -> 2
+        }
+    }.thenBy(Collator.getInstance(Locale.getDefault())) { it.label }
+
+    private fun buildGroup(
+        uid: Int,
         apps: List<AppInfo>,
-        umount: (Int) -> Boolean = { Natives.uidShouldUmount(it) },
-    ): List<GroupedApps> {
-        val collator = Collator.getInstance(Locale.getDefault())
-        val comparator = compareBy<AppInfo> {
-            when {
-                it.allowSu -> 0
-                it.hasCustomProfile -> 1
-                else -> 2
-            }
-        }.thenBy(collator) { it.label }
-        return apps.groupBy { it.uid }.map { (uid, list) ->
-            val sorted = list.sortedWith(comparator)
-            val primary = pickPrimary(sorted)
-            val shouldUmount = umount(uid)
-            val ownerName = if (sorted.size > 1) ownerNameForUid(uid, sorted) else null
+        comparator: Comparator<AppInfo>,
+        detailsLoaded: Boolean = true,
+    ): GroupedApps {
+        val sorted = apps.sortedWith(comparator)
+        return GroupedApps(
+            uid = uid,
+            apps = sorted,
+            primary = pickPrimary(sorted),
+            anyAllowSu = sorted.any { it.allowSu },
+            anyCustom = sorted.any { it.hasCustomProfile },
+            shouldUmount = detailsLoaded && Natives.uidShouldUmount(uid),
+            ownerName = if (detailsLoaded && sorted.size > 1) ownerNameForUid(uid, sorted) else null,
+            detailsLoaded = detailsLoaded,
+        )
+    }
 
-            GroupedApps(
-                uid = uid,
-                apps = sorted,
-                primary = primary,
-                anyAllowSu = sorted.any { it.allowSu },
-                anyCustom = sorted.any { it.hasCustomProfile },
-                shouldUmount = shouldUmount,
-                ownerName = ownerName
-            )
+    private suspend fun preloadIcons(groups: List<GroupedApps>, size: Int) {
+        if (groups.isEmpty()) return
+        val pending = groups.associateTo(linkedMapOf()) { group ->
+            group.uid to ArrayDeque(listOf(group.primary) + group.apps.filter { it != group.primary })
         }
+        waitForVisibleGroups()
+        while (pending.isNotEmpty()) {
+            val uid = visibleUids.value.firstOrNull { it in pending } ?: pending.keys.first()
+            val queue = pending.getValue(uid)
+            val app = queue.removeFirst()
+            if (queue.isEmpty()) pending.remove(uid)
+            val info = app.packageInfo.applicationInfo ?: continue
+            AppIconCache.loadIcon(ksuApp, info, size)
+            yield()
+        }
+    }
+
+    private suspend fun waitForVisibleGroups() {
+        if (iconSize.value > 0 && visibleUids.value.isEmpty()) {
+            withTimeoutOrNull(150L) {
+                visibleUids.first { it.isNotEmpty() }
+            }
+        }
+    }
+
+    private suspend fun publishGroups(
+        groups: List<GroupedApps>,
+        resort: Boolean,
+        finishLoading: Boolean = false,
+    ) = listMutex.withLock {
+        allGroups = groups
+        updateCachedGroupedApps(groups.filter { it.detailsLoaded })
+        updateVisibleApps(resort = resort, finishLoading = finishLoading)
+    }
+
+    private suspend fun loadDetails(groups: List<GroupedApps>): List<GroupedApps> {
+        val pending = groups.associateByTo(linkedMapOf()) { it.uid }
+        val resolved = groups.associateByTo(linkedMapOf()) { it.uid }
+        waitForVisibleGroups()
+        while (pending.isNotEmpty()) {
+            val firstRows = _uiState.value.groupedApps.take(DETAILS_BATCH_SIZE).map { it.uid }
+            val details = withContext(Dispatchers.IO) {
+                val comparator = groupComparator()
+                List(minOf(pending.size, DETAILS_BATCH_SIZE)) {
+                    val uid = requestedUid?.takeIf(pending::containsKey)
+                        ?: visibleUids.value.firstOrNull(pending::containsKey)
+                        ?: firstRows.firstOrNull(pending::containsKey)
+                        ?: pending.keys.first()
+                    val group = checkNotNull(pending.remove(uid))
+                    val apps = group.apps.map { app ->
+                        ensureActive()
+                        repo.loadAppDetails(app)
+                    }
+                    buildGroup(group.uid, apps, comparator)
+                }
+            }
+            for (group in details) {
+                resolved[group.uid] = group
+            }
+            if (pending.isNotEmpty()) publishGroups(resolved.values.toList(), resort = false)
+        }
+        return resolved.values.toList()
     }
 
     private fun groupRank(group: GroupedApps): Int = when {
@@ -330,77 +472,72 @@ class SuperUserViewModel(
         })
     }
 
-    suspend fun fetchAppList() {
-        refreshMutex.withLock {
-            _uiState.update { it.copy(isRefreshing = true, error = null) }
-
-            repo.getAppList().onSuccess { (newApps, ids) ->
-                val (cachedGroups, grouped) = withContext(Dispatchers.IO) {
-                    val cached = buildCachedGroups(newApps)
-                    val umountByUid = cached.associate { it.uid to it.shouldUmount }
-                    cached to buildGroups(filterApps(newApps)) { umountByUid[it] ?: Natives.uidShouldUmount(it) }
-                }
-
-                // Update cache for static method
-                synchronized(appsLock) { cachedApps = newApps }
-                updateCachedGroupedApps(cachedGroups)
-                updateVisibleApps(grouped)
-                _uiState.update { it.copy(userIds = ids, isRefreshing = false, hasLoaded = true) }
-            }.onFailure { e ->
-                Log.e(TAG, "fetchAppList failed", e)
-                _uiState.update {
-                    it.copy(
-                        isRefreshing = false,
-                        hasLoaded = true,
-                        error = e
-                    )
+    private suspend fun fetchAppList() {
+        _uiState.update { it.copy(isRefreshing = true, error = null) }
+        try {
+            val (packages, ids) = repo.getAppList().getOrThrow()
+            val groups = withContext(Dispatchers.Default) {
+                val comparator = groupComparator()
+                packages.groupBy { it.uid }.map { (uid, apps) ->
+                    buildGroup(uid, apps, comparator, detailsLoaded = false)
                 }
             }
-
-            isNeedRefresh = false
+            publishGroups(groups, resort = true)
+            _uiState.update {
+                it.copy(userIds = ids, isRefreshing = false, isLoadingAppDetails = true, hasLoaded = true)
+            }
+            iconGroups.value = groups
+            val resolved = loadDetails(groups)
+            val detailedApps = withContext(Dispatchers.Default) {
+                val byPackageInfo = resolved.flatMap { it.apps }.associateBy { it.packageInfo }
+                packages.map { byPackageInfo.getValue(it.packageInfo) }
+            }
+            synchronized(appsLock) { cachedApps = detailedApps }
+            loadedApps = detailedApps
+            publishGroups(resolved, resort = true, finishLoading = true)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "fetchAppList failed", e)
+            _uiState.update {
+                it.copy(
+                    isRefreshing = false,
+                    isLoadingAppDetails = false,
+                    hasLoaded = true,
+                    error = e,
+                    searchStatus = it.searchStatus.copy(
+                        resultStatus = resultStatus(it.searchStatus.searchText, it.searchResults, false)
+                    )
+                )
+            }
         }
     }
 
     private suspend fun refreshAppList(resort: Boolean = true) {
-        refreshMutex.withLock {
-            val currentApps = synchronized(appsLock) { cachedApps }
-            if (currentApps.isEmpty()) return
-
-            repo.refreshProfiles(currentApps).onSuccess { updatedApps ->
-                // Update cache for static method
-                synchronized(appsLock) { cachedApps = updatedApps }
-
-                val (cachedGroups, grouped) = withContext(Dispatchers.IO) {
-                    val cached = buildCachedGroups(updatedApps)
-                    val umountByUid = cached.associate { it.uid to it.shouldUmount }
-                    val visible = buildGroups(filterApps(updatedApps)) {
-                        umountByUid[it] ?: Natives.uidShouldUmount(it)
-                    }
-                    val result = if (resort) {
-                        visible
-                    } else {
-                        val byUid = visible.associateBy { it.uid }
-                        _uiState.value.groupedApps.map { group ->
-                            byUid[group.uid] ?: group.copy(shouldUmount = Natives.uidShouldUmount(group.uid))
-                        }
-                    }
-                    cached to result
+        repo.refreshProfiles(loadedApps).onSuccess { updatedApps ->
+            val groups = withContext(Dispatchers.IO) {
+                val comparator = groupComparator()
+                updatedApps.groupBy { it.uid }.map { (uid, apps) ->
+                    buildGroup(uid, apps, comparator)
                 }
-                updateCachedGroupedApps(cachedGroups)
-
-                updateVisibleApps(grouped, resort = resort)
-                _uiState.update { it.copy(isRefreshing = false) }
-                isNeedRefresh = false
             }
+            synchronized(appsLock) { cachedApps = updatedApps }
+            loadedApps = updatedApps
+            publishGroups(groups, resort = resort)
+        }.onFailure {
+            Log.e(TAG, "Failed to refresh app profiles", it)
         }
     }
 
     fun loadAppList(force: Boolean = false, resort: Boolean = true): Job {
         return viewModelScope.launch {
-            if (force || _uiState.value.groupedApps.isEmpty()) {
-                fetchAppList()
-            } else {
-                refreshAppList(resort)
+            refreshMutex.withLock {
+                isNeedRefresh = false
+                if (force || loadedApps.isEmpty()) {
+                    fetchAppList()
+                } else {
+                    refreshAppList(resort)
+                }
             }
         }
     }

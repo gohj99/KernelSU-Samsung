@@ -7,8 +7,11 @@ import android.os.Process
 import android.os.UserManager
 import android.util.Log
 import android.util.LruCache
+import androidx.core.graphics.drawable.toBitmap
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import me.weishu.kernelsu.ui.util.AppIconCache.getMainUserId
@@ -35,11 +38,12 @@ object AppIconCache {
     private val maxMemory = Runtime.getRuntime().maxMemory() / 1024
     private val cacheSize = (maxMemory / 8).toInt()
     private val loadSemaphore = Semaphore(4)
+    private val loadLocks = Array(64) { Mutex() }
     private val iconLoaders = ConcurrentHashMap<Int, AppIconLoader>()
 
     private val lruCache = object : LruCache<String, Bitmap>(cacheSize) {
         override fun sizeOf(key: String, value: Bitmap): Int {
-            return value.allocationByteCount / 1024
+            return (value.allocationByteCount / 1024).coerceAtLeast(1)
         }
     }
 
@@ -141,35 +145,35 @@ object AppIconCache {
         return bitmap
     }
 
-    suspend fun loadIcon(context: Context, applicationInfo: ApplicationInfo, size: Int): Bitmap {
+    suspend fun loadIcon(context: Context, applicationInfo: ApplicationInfo, size: Int): Bitmap? {
         val key = buildKey(applicationInfo, size)
+        getCached(applicationInfo, size)?.let { return it }
 
-        lruCache.get(key)?.let {
-            if (!it.isRecycled) return it
-            lruCache.remove(key)
-        }
+        return loadLocks[(key.hashCode() and Int.MAX_VALUE) % loadLocks.size].withLock {
+            getCached(applicationInfo, size)?.let { return@withLock it }
+            loadSemaphore.withPermit {
+                withContext(Dispatchers.IO) {
+                    val bitmap = try {
+                        loadIconBitmap(context, applicationInfo, size)
+                    } catch (e: RuntimeException) {
+                        Log.w(TAG, "Failed to load icon for ${applicationInfo.packageName}", e)
+                        return@withContext runCatching {
+                            context.packageManager.defaultActivityIcon.toBitmap(size, size)
+                        }.getOrNull()?.also { lruCache.put(key, it) }
+                    }
 
-        return loadSemaphore.withPermit {
-            lruCache.get(key)?.let {
-                if (!it.isRecycled) return@withPermit it
-                lruCache.remove(key)
-            }
+                    val gpuBitmap = try {
+                        bitmap.copy(Bitmap.Config.HARDWARE, false)?.also {
+                            bitmap.recycle()
+                        } ?: bitmap.also { it.prepareToDraw() }
+                    } catch (e: Exception) {
+                        Log.d(TAG, "Failed to copy bitmap to HARDWARE config", e)
+                        bitmap.also { it.prepareToDraw() }
+                    }
 
-            withContext(Dispatchers.IO) {
-                val bitmap = loadIconBitmap(context, applicationInfo, size)
-
-                val gpuBitmap = try {
-                    bitmap.copy(Bitmap.Config.HARDWARE, false)?.also {
-                        bitmap.recycle()
-                    } ?: bitmap.also { it.prepareToDraw() }
-                } catch (e: Exception) {
-                    Log.d(TAG, "Failed to copy bitmap to HARDWARE config", e)
-                    bitmap.also { it.prepareToDraw() }
+                    lruCache.put(key, gpuBitmap)
+                    gpuBitmap
                 }
-
-                lruCache.put(key, gpuBitmap)
-
-                gpuBitmap
             }
         }
     }

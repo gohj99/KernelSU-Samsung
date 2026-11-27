@@ -75,7 +75,6 @@ import me.weishu.kernelsu.ui.component.statustag.StatusTag
 import me.weishu.kernelsu.ui.theme.LocalEnableBlur
 import me.weishu.kernelsu.ui.theme.isInDarkTheme
 import me.weishu.kernelsu.ui.util.BlurredBar
-import me.weishu.kernelsu.ui.util.ownerNameForUid
 import me.weishu.kernelsu.ui.util.rememberBlurBackdrop
 import me.weishu.kernelsu.ui.viewmodel.AppSortType
 import top.yukonga.miuix.kmp.basic.BasicComponent
@@ -286,19 +285,16 @@ fun SuperUserPagerMiuix(
             }
         },
         popupHost = {
-            val expandedSearchUids = remember { mutableStateOf(setOf<Int>()) }
-            LaunchedEffect(uiState.searchResults) {
-                expandedSearchUids.value = uiState.searchResults
-                    .filter { it.apps.size > 1 }
-                    .map { it.uid }
-                    .toSet()
-            }
+            val collapsedSearchUids = remember(searchStatus.searchText) { mutableStateOf(setOf<Int>()) }
             searchStatus.SearchPager(
                 onSearchStatusChange = actions.onSearchStatusChange,
                 defaultResult = {
                     val imeBottomPadding = WindowInsets.ime.asPaddingValues().calculateBottomPadding()
                     if (uiState.recentlyInstalledResults.isNotEmpty()) {
+                        val recentListState = rememberLazyListState()
+                        ReportVisibleAppGroups(recentListState, actions.onVisibleGroupsChange, search = true)
                         LazyColumn(
+                            state = recentListState,
                             modifier = Modifier
                                 .fillMaxSize()
                                 .overScrollVertical(),
@@ -344,7 +340,10 @@ fun SuperUserPagerMiuix(
                 searchBarTopPadding = dynamicTopPadding,
             ) {
                 val imeBottomPadding = WindowInsets.ime.asPaddingValues().calculateBottomPadding()
+                val searchListState = rememberLazyListState()
+                ReportVisibleAppGroups(searchListState, actions.onVisibleGroupsChange, search = true)
                 LazyColumn(
+                    state = searchListState,
                     modifier = Modifier
                         .fillMaxSize()
                         .overScrollVertical(),
@@ -353,7 +352,7 @@ fun SuperUserPagerMiuix(
                         Spacer(Modifier.height(6.dp))
                     }
                     items(uiState.searchResults, key = { it.uid }, contentType = { "group" }) { group ->
-                        val expanded = expandedSearchUids.value.contains(group.uid)
+                        val expanded = group.uid !in collapsedSearchUids.value
                         AnimatedVisibility(
                             visible = uiState.searchResults.isNotEmpty(),
                             enter = fadeIn() + expandVertically(),
@@ -364,8 +363,11 @@ fun SuperUserPagerMiuix(
                                     group = group,
                                     onToggleExpand = {
                                         if (group.apps.size > 1) {
-                                            expandedSearchUids.value =
-                                                if (expanded) expandedSearchUids.value - group.uid else expandedSearchUids.value + group.uid
+                                            collapsedSearchUids.value = if (expanded) {
+                                                collapsedSearchUids.value + group.uid
+                                            } else {
+                                                collapsedSearchUids.value - group.uid
+                                            }
                                         }
                                     },
                                 ) {
@@ -400,8 +402,10 @@ fun SuperUserPagerMiuix(
         val layoutDirection = LocalLayoutDirection.current
         val lazyListState = rememberLazyListState()
         searchStatus.SearchBox {
+            ReportVisibleAppGroups(lazyListState, actions.onVisibleGroupsChange)
+            KeepAppListAtTop(lazyListState, uiState.isLoadingAppDetails)
             val refreshTick = remember { mutableIntStateOf(0) }
-            val latestGroupedApps = rememberUpdatedState(uiState.groupedApps)
+            val latestFirstUid = rememberUpdatedState(uiState.groupedApps.firstOrNull()?.uid)
             val latestRefreshing = rememberUpdatedState(uiState.isRefreshing)
             ScrollToTopOnChange(
                 lazyListState,
@@ -410,7 +414,7 @@ fun SuperUserPagerMiuix(
                 uiState.showOnlyPrimaryUserApps,
                 refreshTick.intValue,
                 isBusy = { latestRefreshing.value },
-            ) { latestGroupedApps.value }
+            ) { latestFirstUid.value }
             val pullToRefreshState = rememberPullToRefreshState()
             val refreshTexts = listOf(
                 stringResource(R.string.refresh_pulling),
@@ -571,7 +575,7 @@ private fun GroupItem(
                     .weight(1f),
             ) {
                 Text(
-                    text = if (group.apps.size > 1) ownerNameForUid(group.uid) else group.primary.label,
+                    text = if (group.apps.size > 1) group.ownerName ?: group.uid.toString() else group.primary.label,
                     modifier = Modifier.basicMarquee(),
                     fontWeight = FontWeight(550),
                     color = colorScheme.onSurface,

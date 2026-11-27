@@ -33,6 +33,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MaterialTheme.colorScheme
 import androidx.compose.material3.MenuDefaults
 import androidx.compose.material3.SelectableDropdownMenuItem
@@ -67,11 +68,9 @@ import me.weishu.kernelsu.ui.component.AppIconImage
 import me.weishu.kernelsu.ui.component.ScrollToTopOnChange
 import me.weishu.kernelsu.ui.component.material.ExpressiveScaffold
 import me.weishu.kernelsu.ui.component.material.SearchAppBar
-import me.weishu.kernelsu.ui.component.material.SegmentedColumn
 import me.weishu.kernelsu.ui.component.material.SegmentedItem
 import me.weishu.kernelsu.ui.component.material.SegmentedListItem
 import me.weishu.kernelsu.ui.component.statustag.StatusTag
-import me.weishu.kernelsu.ui.util.ownerNameForUid
 import me.weishu.kernelsu.ui.viewmodel.AppSortType
 
 @Composable
@@ -245,6 +244,7 @@ fun SuperUserPagerMaterial(
                 },
                 scrollBehavior = scrollBehavior,
                 defaultContent = { bottomPadding, closeSearch ->
+                    ReportVisibleAppGroups(searchListState, actions.onVisibleGroupsChange, search = true)
                     LaunchedEffect(localSearchText) {
                         searchListState.scrollToItem(0)
                     }
@@ -260,25 +260,26 @@ fun SuperUserPagerMaterial(
                             bottom = 16.dp + bottomPadding
                         ),
                     ) {
-                        if (uiState.recentlyInstalledResults.isNotEmpty()) {
+                        val recent = uiState.recentlyInstalledResults
+                        if (recent.isNotEmpty()) {
                             item {
-                                SegmentedColumn(
-                                    title = stringResource(R.string.recently_installed),
-                                    content = uiState.recentlyInstalledResults.map { group ->
-                                        @Composable {
-                                            SearchGroupItem(
-                                                group = group,
-                                                closeSearch = closeSearch,
-                                                onOpenProfile = actions.onOpenProfile,
-                                            )
-                                        }
-                                    }
+                                Text(
+                                    text = stringResource(R.string.recently_installed),
+                                    style = MaterialTheme.typography.titleSmallEmphasized,
+                                    color = colorScheme.primary,
+                                    modifier = Modifier.padding(start = 16.dp, bottom = 6.dp)
                                 )
+                            }
+                            itemsIndexed(recent, key = { _, group -> group.uid }) { index, group ->
+                                SegmentedItem(index = index, count = recent.size) {
+                                    SearchGroupItem(group, closeSearch, actions.onOpenProfile)
+                                }
                             }
                         }
                     }
                 },
                 searchContent = { bottomPadding, closeSearch ->
+                    ReportVisibleAppGroups(searchListState, actions.onVisibleGroupsChange, search = true)
                     LaunchedEffect(localSearchText) {
                         searchListState.scrollToItem(0)
                     }
@@ -329,9 +330,11 @@ fun SuperUserPagerMaterial(
                 )
             },
         ) {
+            ReportVisibleAppGroups(listState, actions.onVisibleGroupsChange)
+            KeepAppListAtTop(listState, uiState.isLoadingAppDetails)
             val expandedSearchUids = remember { mutableStateOf(setOf<Int>()) }
 
-            val latestGroupedApps = rememberUpdatedState(uiState.groupedApps)
+            val latestFirstUid = rememberUpdatedState(uiState.groupedApps.firstOrNull()?.uid)
             val latestRefreshing = rememberUpdatedState(uiState.isRefreshing)
             ScrollToTopOnChange(
                 listState,
@@ -340,7 +343,7 @@ fun SuperUserPagerMaterial(
                 uiState.showOnlyPrimaryUserApps,
                 refreshTick.intValue,
                 isBusy = { latestRefreshing.value },
-            ) { latestGroupedApps.value }
+            ) { latestFirstUid.value }
 
             LazyColumn(
                 state = listState,
@@ -504,7 +507,7 @@ private fun GroupItem(
         onLongClick = if (group.apps.size > 1) onToggleExpand else null,
         headlineContent = {
             Text(
-                text = if (group.apps.size > 1) ownerNameForUid(group.uid) else group.primary.label,
+                text = if (group.apps.size > 1) group.ownerName ?: group.uid.toString() else group.primary.label,
                 overflow = TextOverflow.Ellipsis,
                 maxLines = 1
             )
